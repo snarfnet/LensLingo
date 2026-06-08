@@ -1,4 +1,4 @@
-name: iOS Build
+name: iOS Build & Sign
 
 on:
   push:
@@ -9,14 +9,36 @@ on:
 jobs:
   build:
     runs-on: macos-latest
-    
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Select Xcode
       run: sudo xcode-select -s /Applications/Xcode_16.2.app
-      
-    - name: Build
+
+    - name: Install XcodeGen
+      run: brew install xcodegen
+
+    - name: Generate Xcode project
+      run: xcodegen generate
+      working-directory: ${{ github.workspace }}
+
+    - name: Setup Code signing
+      env:
+        APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+        APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        TEAM_ID: ${{ secrets.TEAM_ID }}
+      run: |
+        mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+        echo "${{ secrets.PROVISIONING_PROFILE_BASE64 }}" | base64 --decode > ~/Library/MobileDevice/Provisioning\ Profiles/LensLingo.mobileprovision
+        echo "${{ secrets.CERTIFICATE_P12_BASE64 }}" | base64 --decode > certificate.p12
+        security create-keychain -p "" build.keychain
+        security import certificate.p12 -k build.keychain -P "${{ secrets.CERTIFICATE_PASSWORD }}" -T /usr/bin/codesign
+        security list-keychains -s build.keychain
+        security default-keychain -s build.keychain
+        security unlock-keychain -p "" build.keychain
+
+    - name: Build for Simulator (no signing required)
       run: |
         xcodebuild \
           -project LensLingo.xcodeproj \
@@ -25,3 +47,32 @@ jobs:
           -skipPackagePluginValidation \
           -skipMacroValidation \
           build
+
+    - name: Build for Generic iOS Device (for archive)
+      if: github.event_name == 'push'
+      run: |
+        xcodebuild \
+          -project LensLingo.xcodeproj \
+          -scheme LensLingo \
+          -destination 'generic/platform=iOS' \
+          -archivePath LensLingo.xcarchive \
+          -allowProvisioningUpdates \
+          -allowProvisioningDeviceRegistration \
+          archive
+
+    - name: Export IPA
+      if: github.event_name == 'push'
+      run: |
+        mkdir -p build
+        xcodebuild -exportArchive \
+          -archivePath LensLingo.xcarchive \
+          -exportPath build \
+          -exportOptionsPlist ExportOptions.plist
+
+    - name: Upload IPA artifact
+      if: github.event_name == 'push'
+      uses: actions/upload-artifact@v4
+      with:
+        name: LensLingo-iOS
+        path: build/*.ipa
+        retention-days: 30
